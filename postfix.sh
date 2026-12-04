@@ -11,7 +11,7 @@
 #   命令行：sudo bash postfix.sh [status|test|dns|check]
 set -euo pipefail
 
-VERSION=1.0.0
+VERSION=1.0.1
 MARK="# managed-by: postfix.sh"
 ST=/etc/postfix-sh                        # 本脚本的状态目录
 CONF=$ST/config
@@ -139,18 +139,45 @@ detect_public_ip() {
     echo ""
 }
 
-smtp_banner() {   # smtp_banner 主机 -> 打印对方 25 端口的第一行（220 …）；连不上返回 1
-    local l
-    l=$(timeout 12 bash -c 'exec 3<>"/dev/tcp/$1/25" || exit 1; IFS= read -r -t 10 l <&3 || exit 1; printf "%s" "$l"' _ "$1" 2>/dev/null) || return 1
-    l="${l%$'\r'}"
-    [[ "$l" == 220* ]] || return 1
-    echo "$l"
+# smtp_probe 主机 [等欢迎语的秒数] [端口] -> PROBE 里是对方的第一行，PROBE_SECS 是用了几秒
+#   返回 0 = 收到 220；3 = 收到了但不是 220（例如 554 拒绝本机 IP）；2 = TCP 连上了但没等到欢迎语；1 = 连不上
+# 只走 IPv4（Postfix 配置了 inet_protocols = ipv4）。nc -z 只测 TCP，这里还要等对方的 220 欢迎语：
+# 有的收件服务器会故意晚几秒到几十秒才打招呼，Postfix 会等 300 秒，所以「没等到」不等于发不出去。
+PROBE="" PROBE_SECS=0
+smtp_probe() {
+    local wait="${2:-30}" port="${3:-25}" ip t0 rc=0
+    PROBE=""; PROBE_SECS=0
+    if valid_ipv4 "$1"; then ip="$1"; else ip=$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 {print $1}'); fi
+    [ -n "$ip" ] || return 1
+    t0=$SECONDS
+    PROBE=$(timeout $((wait + 10)) bash -c '
+        exec 3<>"/dev/tcp/$1/$2" || exit 1
+        IFS= read -r -t "$3" l <&3 || exit 2
+        printf "%s" "$l"' _ "$ip" "$port" "$wait" 2>/dev/null) || rc=$?
+    PROBE_SECS=$((SECONDS - t0))
+    PROBE="${PROBE%$'\r'}"
+    case $rc in
+        0) [[ "$PROBE" == 220* ]] && return 0; return 3 ;;
+        2) return 2 ;;
+        *) return 1 ;;   # 1 = 连接被拒 / 不可达，124 = 连接超时
+    esac
+}
+probe_text() {   # probe_text 主机 返回码 -> 一句话说明
+    local slow=""
+    [ "$PROBE_SECS" -ge 3 ] && slow="（对方 ${PROBE_SECS} 秒后才打招呼，Postfix 会等，不影响）"
+    case $2 in
+        0) echo "能连上 $1：$PROBE$slow" ;;
+        3) echo "$1 拒绝了本机：$PROBE" ;;
+        2) echo "能连上 $1 的 25 端口，但 ${PROBE_SECS} 秒内没等到欢迎语（对方故意延迟或断开；Postfix 最多等 300 秒，测试邮件能发出就没问题）" ;;
+        *) echo "连不上 $1 的 25 端口：本机出站 25 被封？（自查：nc -4 -vz -w 5 $1 25）" ;;
+    esac
 }
 
-check_port25() {   # 本机能不能连出 25 端口
-    local h b
+check_port25() {   # 本机能不能连出 25 端口：TCP 能通就算通过，打印说明
+    local h rc
     for h in "route1.$CF_MX" gmail-smtp-in.l.google.com; do
-        b=$(smtp_banner "$h") && { echo "$h: $b"; return 0; }
+        rc=0; smtp_probe "$h" 30 || rc=$?
+        [ "$rc" = 1 ] || { probe_text "$h" "$rc"; return 0; }
     done
     return 1
 }
@@ -538,7 +565,7 @@ install() {
     info "检查本机能否连出 25 端口…"
     if p25=$(check_port25); then ok "$p25"
     else
-        warn "连不上外面的 25 端口（route1.$CF_MX、gmail-smtp-in.l.google.com）：这台 VPS 可能也封了出站 25，装好也发不出信"
+        warn "连不上外面的 25 端口（route1.$CF_MX、gmail-smtp-in.l.google.com，只测 IPv4）：这台 VPS 可能也封了出站 25，装好也发不出信"
         confirm "仍然继续？" n || exit 0
     fi
 
@@ -652,7 +679,12 @@ check_dns() {
 
     mx=$(mx_of "$(split_list "$RCPTS" | head -1 | sed 's/.*@//')" | head -1)
     if [ -n "$mx" ]; then
-        if res=$(smtp_banner "$mx"); then ok "25    能连上 $mx：$res"; else bad "25    连不上 $mx 的 25 端口：本机出站 25 被封？"; fi
+        local rc=0; smtp_probe "$mx" 30 || rc=$?
+        case $rc in
+            0) ok "25    $(probe_text "$mx" 0)" ;;
+            2) meh "25    $(probe_text "$mx" 2)" ;;
+            *) bad "25    $(probe_text "$mx" "$rc")" ;;
+        esac
     fi
 
     rev=$(awk -F. '{print $4"."$3"."$2"."$1}' <<< "$PUBLIC_IP")
